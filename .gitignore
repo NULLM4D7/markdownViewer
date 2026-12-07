@@ -36,9 +36,15 @@ qrc_*.cpp
 # !releases/*.zip
 # !releases/*.exe
 
+# ===== 本地工作区 / AI 助手数据，勿提交 =====
+.workbuddy/
+
 # ===== 编辑器 / IDE =====
 .vscode/
 .vs/
+.idea/
+.claude/
+.cursor/
 *.suo
 *.sln
 *.vcxproj*

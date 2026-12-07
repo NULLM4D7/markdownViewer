@@ -5,9 +5,169 @@
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QHBoxLayout>
+#include <QVBoxLayout>
 #include <QStyle>
 #include <QStatusBar>
 #include <QRegularExpression>
+#include <QVector>
+#include <QtGlobal>
+#include <QDockWidget>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QTextEdit>
+#include <QTextDocument>
+#include <QKeyEvent>
+#include <QShortcut>
+#include <QKeySequence>
+#include <QGuiApplication>
+#include <QPalette>
+
+namespace {
+
+// 将单元格内的常见 HTML 片段转成 "GFM 兼容的内联 HTML + Markdown"。
+// 关键结论（Qt 6.12 实测）：
+//   - GFM 单元格内可直接内联 <img src width alt/>，尺寸可被正确渲染；
+//     若转成 ![alt](src) 则会丢失 width，导致 GIF 按原始巨大尺寸撑满表格。
+//   - GFM 单元格内出现 <br> 会吞掉其后的文字，必须改成空格。
+//   - <em>/<strong> 转成 Markdown 的 *...* / **...** 更稳妥。
+QString cellHtmlToMarkdown(QString cell)
+{
+    // 先把 <img> 标签原样抠出，用占位符保护，避免被后续"去掉残留标签"误删。
+    // 该 Qt 构建没有 replace(regex, functor) 重载，改用 globalMatch + 倒序替换。
+    QRegularExpression imgRe(R"(<img\b[^>]*/?>)",
+                             QRegularExpression::CaseInsensitiveOption);
+    QVector<QPair<int, int>> imgPos;   // (start, length)
+    QStringList imgTags;
+    QRegularExpressionMatchIterator imgIt = imgRe.globalMatch(cell);
+    while (imgIt.hasNext()) {
+        const QRegularExpressionMatch m = imgIt.next();
+        QString tag = m.captured();
+        // 统一补成自闭合形式，确保 Qt markdown 解析器识别为 void 元素
+        if (!tag.endsWith(QLatin1String("/>"))) {
+            if (tag.endsWith(QLatin1Char('>')))
+                tag.insert(tag.size() - 1, QLatin1Char('/'));
+        }
+        imgPos << qMakePair(m.capturedStart(), m.capturedLength());
+        imgTags << tag;
+    }
+    for (int i = 0; i < imgTags.size(); ++i)
+        cell.replace(imgPos.at(i).first, imgPos.at(i).second,
+                     QStringLiteral("\x02%1\x02").arg(i));
+
+    // <br> -> 空格（不能用 <br>，否则其后文字被吞）
+    cell.replace(QRegularExpression(R"(<br\s*/?>)",
+                                    QRegularExpression::CaseInsensitiveOption),
+                 QStringLiteral(" "));
+
+    // <em>/<i> -> *text*
+    cell.replace(QRegularExpression(R"(<(em|i)\b[^>]*>(.*?)</\1>)",
+                                    QRegularExpression::CaseInsensitiveOption |
+                                    QRegularExpression::DotMatchesEverythingOption),
+                 R"(*\2*)");
+
+    // <strong>/<b> -> **text**
+    cell.replace(QRegularExpression(R"(<(strong|b)\b[^>]*>(.*?)</\1>)",
+                                    QRegularExpression::CaseInsensitiveOption |
+                                    QRegularExpression::DotMatchesEverythingOption),
+                 R"(**\2**)");
+
+    // <a href="u">t</a> -> [t](u)
+    cell.replace(QRegularExpression(R"(<a\b[^>]*href\s*=\s*["']?([^"'\s>]+)["']?[^>]*>(.*?)</a>)",
+                                    QRegularExpression::CaseInsensitiveOption |
+                                    QRegularExpression::DotMatchesEverythingOption),
+                 R"([\2](\1))");
+
+    // 其余残留标签一律去掉（<img> 已被占位符保护）
+    cell.remove(QRegularExpression(R"(<[^>]+>)"));
+
+    // 还原 <img> 占位符
+    for (int i = 0; i < imgTags.size(); ++i)
+        cell.replace(QStringLiteral("\x02%1\x02").arg(i), imgTags.at(i));
+
+    // 转义管道符，避免破坏 GFM 表格结构
+    cell.replace(QLatin1Char('|'), QLatin1String("\\|"));
+
+    return cell.trimmed();
+}
+
+// 把原生 HTML <table> 转成 GFM 管道表格。
+// Qt 的 QTextDocument::setMarkdown 基于 CommonMark，不渲染原始 HTML 块，
+// 遇到 <table> 会整块丢弃；转成 GFM 表格后可被正确渲染。
+QString convertHtmlTables(QString text)
+{
+    const QRegularExpression tableRe(R"(<table\b[^>]*>(.*?)</table>)",
+                                     QRegularExpression::CaseInsensitiveOption |
+                                     QRegularExpression::DotMatchesEverythingOption);
+
+    // 先收集所有表格的位置与替换文本，再倒序替换（避免位置偏移）
+    QVector<QPair<int, int>> tablePos;   // (start, length)
+    QStringList tableText;
+
+    QRegularExpressionMatchIterator tableIt = tableRe.globalMatch(text);
+    while (tableIt.hasNext()) {
+        const QRegularExpressionMatch m = tableIt.next();
+        const QString body = m.captured(1);
+
+        const QRegularExpression trRe(R"(<tr\b[^>]*>(.*?)</tr>)",
+                                      QRegularExpression::CaseInsensitiveOption |
+                                      QRegularExpression::DotMatchesEverythingOption);
+        const QRegularExpression tdRe(R"(<t[dh]\b[^>]*>(.*?)</t[dh]>)",
+                                      QRegularExpression::CaseInsensitiveOption |
+                                      QRegularExpression::DotMatchesEverythingOption);
+
+        QVector<QStringList> table;
+        QRegularExpressionMatchIterator trIt = trRe.globalMatch(body);
+        while (trIt.hasNext()) {
+            const QString tr = trIt.next().captured(1);
+            QStringList cells;
+            QRegularExpressionMatchIterator tdIt = tdRe.globalMatch(tr);
+            while (tdIt.hasNext())
+                cells << cellHtmlToMarkdown(tdIt.next().captured(1));
+            if (!cells.isEmpty())
+                table << cells;
+        }
+
+        if (table.isEmpty()) {   // 无法解析时原样保留，不丢内容
+            tablePos << qMakePair(m.capturedStart(), m.capturedLength());
+            tableText << m.captured();
+            continue;
+        }
+
+        int cols = 0;
+        for (const QStringList &row : table)
+            cols = qMax(cols, row.size());
+        if (cols == 0) {
+            tablePos << qMakePair(m.capturedStart(), m.capturedLength());
+            tableText << m.captured();
+            continue;
+        }
+
+        auto makeRow = [cols](const QStringList &cells) {
+            QStringList padded = cells;
+            while (padded.size() < cols)
+                padded << QString();
+            return QStringLiteral("| %1 |").arg(padded.join(QLatin1String(" | ")));
+        };
+
+        QStringList gfm;
+        gfm << makeRow(table.first());              // 首行作表头
+        QStringList seps(cols, QStringLiteral("---"));
+        gfm << QStringLiteral("| %1 |").arg(seps.join(QLatin1String(" | "))); // 分隔行
+        for (int i = 1; i < table.size(); ++i)
+            gfm << makeRow(table.at(i));
+
+        // 前后补空行，确保 GFM 表格作为独立块被解析
+        tablePos << qMakePair(m.capturedStart(), m.capturedLength());
+        tableText << (QStringLiteral("\n") + gfm.join(QLatin1Char('\n')) + QStringLiteral("\n"));
+    }
+
+    for (int i = tablePos.size() - 1; i >= 0; --i)
+        text.replace(tablePos.at(i).first, tablePos.at(i).second, tableText.at(i));
+
+    return text;
+}
+
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -21,6 +181,7 @@ MainWindow::MainWindow(QWidget *parent)
     setupMenus();
     setupShortcuts();
     setupCornerButtons(); // 在初始化最后调用
+    setupFindBar();       // 底部停靠查找栏
 
     // 新增：在状态栏左侧添加文件名标签
     fileLabel = new QLabel(this);
@@ -91,6 +252,13 @@ void MainWindow::setViewMode(int mode)
         break;
     }
     updateViewButtons();
+
+    // 视图切换后，若查找栏打开且有查找词，按新视图重新定位/高亮
+    if (findDock && findDock->isVisible() && findEdit && !findEdit->text().isEmpty()) {
+        editorMatchIndex = -1;
+        previewMatchIndex = -1;
+        performFind(true, true);
+    }
 }
 
 QString MainWindow::preprocessMarkdown(const QString &markdown)
@@ -100,34 +268,100 @@ QString MainWindow::preprocessMarkdown(const QString &markdown)
     // 1. 移除 GFM 特有的 markdown="1" 属性
     result.replace(QRegularExpression("markdown=\"1\""), "");
 
-    // 2. 简化不支持的复杂 div (如居中 div)，直接去掉 div 标签，保留内容
+    // 1.5 规范化 void 元素为自闭合形式（关键兼容点）。
+    //     Qt 6.12 的 setMarkdown 遇到"非自闭合"的 <br> / <img ...>（结尾没有 />）
+    //     会把标签之后的内容当作 HTML 属性区吞掉，导致标题/表格及其后整篇文档解析崩溃。
+    //     实测自闭合的 <br />、<img ... /> 均可正常渲染且不影响后续内容。
+    //     统一替换：不管原来是否带 /，都规范成自闭合形式。
+    result.replace(QRegularExpression(R"(<br\b[^>]*>)",
+                                      QRegularExpression::CaseInsensitiveOption),
+                   QStringLiteral("<br />"));
+    // <img ...> / <img .../> -> <img ... />（用捕获组保留全部属性，去掉尾部可能已有的 /）
+    result.replace(QRegularExpression(R"(<img\b([^>]*?)/?>)",
+                                      QRegularExpression::CaseInsensitiveOption),
+                   QStringLiteral("<img\\1 />"));
+
+    // 2. 兼容原生 HTML 表格：先转成 GFM 管道表格 + Markdown 图片。
+    //    必须在剥离 <div> 之前处理，否则表格会与 div 一起被误处理；
+    //    转成 GFM 后可绕开 Qt setMarkdown 丢弃原始 HTML 块的问题。
+    result = convertHtmlTables(result);
+
+    // 3. 简化不支持的复杂 div (如居中 div)，直接去掉 div 标签，保留内容
     // 注意：Qt 的 QTextDocument 支持简单 HTML，但块级 div 经常导致内部 markdown 不解析
     result.replace(QRegularExpression("<div[^>]*>"), "");
     result.replace(QRegularExpression("</div>"), "");
 
-    // 3. 将纯文本的长链接转换为 Markdown 链接格式
-    // 匹配不在括号内的 http/https 链接
-    QRegularExpression urlRegex(R"((?<![\[\(])(https?://[^\s\)]+))");
-    QRegularExpressionMatchIterator it = urlRegex.globalMatch(result);
+    // 3.5 兼容 <details>/<summary> 折叠块。
+    //     Qt 的 setMarkdown 不支持 details，会把整个块内容挤成一段、丢失列表/代码块/链接结构。
+    //     方案：把 <details><summary>标题</summary> 转成加粗行 "**▸ 标题**"（可折叠语义以符号示意），
+    //     </details> 去掉，块内markdown保持原样即可正常解析（列表/代码块/链接均验证通过）。
+    {
+        // summary 标题内的 <b>/<strong> 先转成 markdown 粗体，避免残留 HTML 标签
+        QRegularExpression openRe(R"(<details\b[^>]*>\s*<summary\b[^>]*>(.*?)</summary>)",
+                                  QRegularExpression::CaseInsensitiveOption |
+                                  QRegularExpression::DotMatchesEverythingOption);
+        QVector<QPair<int, int>> pos;
+        QStringList repl;
+        QRegularExpressionMatchIterator dit = openRe.globalMatch(result);
+        while (dit.hasNext()) {
+            const QRegularExpressionMatch m = dit.next();
+            QString title = m.captured(1).trimmed();
+            // 标题内 <b>/<strong>/<i>/<em> 转 markdown
+            title.replace(QRegularExpression(R"(</?(b|strong)\b[^>]*>)",
+                                             QRegularExpression::CaseInsensitiveOption),
+                          QStringLiteral("**"));
+            title.replace(QRegularExpression(R"(</?(i|em)\b[^>]*>)",
+                                             QRegularExpression::CaseInsensitiveOption),
+                          QStringLiteral("*"));
+            title.remove(QRegularExpression(R"(<[^>]+>)"));
+            pos << qMakePair(m.capturedStart(), m.capturedLength());
+            repl << QStringLiteral("**▸ %1**\n").arg(title);
+        }
+        for (int i = pos.size() - 1; i >= 0; --i)
+            result.replace(pos.at(i).first, pos.at(i).second, repl.at(i));
 
-    // 由于替换会改变字符串位置，我们需要倒序替换，或者使用 QRegularExpression 的 replace
-    // 这里使用一个简单的替换逻辑：如果不是以 ]( 开头，就把它包起来
-    result.replace(QRegularExpression(R"((^|[^\("])(https?://[^\s\)]+))"), R"(\1[\2](\2))");
+        // 去掉 </details>，保留一个换行以维持块间分隔
+        result.replace(QRegularExpression(R"(</details\s*>)",
+                                          QRegularExpression::CaseInsensitiveOption),
+                       QStringLiteral("\n"));
+        // 兜底：万一有孤立 <details>（无 summary），直接去掉标签
+        result.remove(QRegularExpression(R"(<details\b[^>]*>)",
+                                         QRegularExpression::CaseInsensitiveOption));
+    }
 
-    // 4. 处理 GitHub 徽章这种嵌套图片：[![alt](img_url)](link_url)
+    // 4. 将纯文本的长链接转换为 Markdown 链接格式。
+    //    排除已在 Markdown 链接 ](...)、HTML 属性 ="..." 中的 URL，避免误伤。
+    // 注意：模式中含 )" 会提前终止原始字符串，故用普通字符串并转义引号
+    const QString urlPattern = "(^|[^\\(\"'=])(https?://[^\\s\\)\"']+)";
+    result.replace(QRegularExpression(urlPattern), R"(\1[\2](\2))");
+
+    // 5. 处理 GitHub 徽章这种嵌套图片：[![alt](img_url)](link_url)
     // Qt 有时处理不了，我们可以把它降级为普通图片或纯文本链接，避免显示乱码
     // 这是一个简化的正则，能匹配大部分徽章
     QRegularExpression badgeRegex(R"(\[!\[([^\]]*)\]\(([^\)]+)\)\]\(([^\)]+)\))");
     result.replace(badgeRegex, R"(![\1](\2))"); // 降级为单层图片
 
-    // 5. 处理表格中嵌套的复杂 HTML（比如赞助商表格里的 div 和 a 标签）
-    // 因为 Qt 的表格不支持单元格内的复杂渲染，我们可以把单元格里的 HTML 标签去掉，只保留文字
-    // 这里的逻辑比较复杂，简单粗暴的方法是：如果行是以 | 开头，则替换掉内部的 HTML
+    // 6. 处理原生管道表格中嵌套的复杂 HTML（比如赞助商表格里的 div 和 a 标签）。
+    //    步骤 2 生成的 GFM 表格单元格里保留了内联 <img>（为了 width 尺寸），
+    //    这里清理其它残留标签时，必须同时保护 <img> 与 ![alt](url) 不被误删。
     QStringList lines = result.split('\n');
     for (int i = 0; i < lines.size(); ++i) {
-        if (lines[i].trimmed().startsWith('|')) {
-            // 将 | <div...> <a...>文字</a> | 转为 | 文字 |
+        if (lines[i].trimmed().startsWith('|') && lines[i].contains('<')) {
+            // 同时匹配 Markdown 图片/链接 与 内联 <img> 标签，放入占位符
+            QStringList placeholders;
+            QRegularExpression keepRe(R"((!?\[[^\]]*\]\([^\)]*\)|<img\b[^>]*/?>))",
+                                      QRegularExpression::CaseInsensitiveOption);
+            QRegularExpressionMatchIterator li = keepRe.globalMatch(lines[i]);
+            while (li.hasNext())
+                placeholders << li.next().captured();
+
+            for (int k = 0; k < placeholders.size(); ++k)
+                lines[i].replace(placeholders.at(k), QStringLiteral("\x01%1\x02").arg(k));
+
             lines[i].remove(QRegularExpression("<[^>]+>"));
+
+            for (int k = 0; k < placeholders.size(); ++k)
+                lines[i].replace(QStringLiteral("\x01%1\x02").arg(k), placeholders.at(k));
         }
     }
     result = lines.join('\n');
@@ -249,24 +483,206 @@ void MainWindow::saveToFile(const QString &path)
     updateWindowTitle(); // 替换原本的 setWindowTitle
 }
 
+// ---------- 底部停靠查找栏 ----------
+
+void MainWindow::setupFindBar()
+{
+    findDock = new QDockWidget(tr("查找"), this);
+    findDock->setObjectName(QStringLiteral("findDock"));
+    findDock->setAllowedAreas(Qt::BottomDockWidgetArea);
+    findDock->setFeatures(QDockWidget::DockWidgetClosable |
+                          QDockWidget::DockWidgetMovable);
+
+    QWidget *bar = new QWidget(findDock);
+    QHBoxLayout *lay = new QHBoxLayout(bar);
+    lay->setContentsMargins(8, 5, 8, 5);
+    lay->setSpacing(6);
+
+    QLabel *caption = new QLabel(tr("查找:"), bar);
+    findEdit = new QLineEdit(bar);
+    findEdit->setPlaceholderText(tr("输入查找内容..."));
+    findEdit->setClearButtonEnabled(true);
+    findEdit->setMinimumWidth(180);
+
+    findStatus = new QLabel(tr("0 / 0"), bar);
+    findStatus->setMinimumWidth(70);
+    findStatus->setAlignment(Qt::AlignCenter);
+
+    findPrevBtn = new QPushButton(tr("◀ 上一个"), bar);
+    findNextBtn = new QPushButton(tr("查找下一个 ▶"), bar);
+    QPushButton *closeBtn = new QPushButton(tr("关闭"), bar);
+    findNextBtn->setDefault(true);
+
+    lay->addWidget(caption);
+    lay->addWidget(findEdit, 1);
+    lay->addWidget(findStatus);
+    lay->addWidget(findPrevBtn);
+    lay->addWidget(findNextBtn);
+    lay->addWidget(closeBtn);
+
+    findDock->setWidget(bar);
+    addDockWidget(Qt::BottomDockWidgetArea, findDock);
+    findDock->hide();   // 默认隐藏，Ctrl+F 唤出
+
+    connect(findEdit, &QLineEdit::textChanged, this, &MainWindow::onFindTextChanged);
+    connect(findEdit, &QLineEdit::returnPressed, this, &MainWindow::findNext);
+    connect(findNextBtn, &QPushButton::clicked, this, &MainWindow::findNext);
+    connect(findPrevBtn, &QPushButton::clicked, this, &MainWindow::findPrevious);
+    connect(closeBtn, &QPushButton::clicked, this, &MainWindow::closeFindBar);
+    // 点击 dock 自带关闭按钮隐藏时，同步清除高亮
+    connect(findDock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
+        if (!visible) clearFindHighlights();
+    });
+
+    // Esc 关闭查找栏（焦点在查找栏内时生效）
+    QShortcut *esc = new QShortcut(QKeySequence(Qt::Key_Escape), findDock);
+    esc->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(esc, &QShortcut::activated, this, &MainWindow::closeFindBar);
+}
+
+void MainWindow::collectMatches(QTextDocument *doc, const QString &term,
+                                QVector<QTextCursor> &out) const
+{
+    out.clear();
+    if (!doc || term.isEmpty()) return;
+    QTextCursor from(doc);
+    from.movePosition(QTextCursor::Start);
+    while (true) {
+        QTextCursor m = doc->find(term, from);
+        if (m.isNull()) break;
+        out.append(m);
+        from.setPosition(m.selectionEnd());
+    }
+}
+
+void MainWindow::clearFindHighlights()
+{
+    editor->setExtraSelections({});
+    preview->setExtraSelections({});
+    editorMatches.clear();
+    previewMatches.clear();
+    editorMatchIndex = -1;
+    previewMatchIndex = -1;
+    if (findStatus) findStatus->setText(tr("0 / 0"));
+}
+
+void MainWindow::performFind(bool forward, bool fromStart)
+{
+    if (!findEdit) return;
+    const QString term = findEdit->text();
+    if (term.isEmpty()) {
+        clearFindHighlights();
+        return;
+    }
+
+    // 依据当前视图模式决定查哪些视图：源码=0, 分屏=1, 预览=2
+    const bool doEditor = (currentViewMode == 0 || currentViewMode == 1);
+    const bool doPreview = (currentViewMode == 1 || currentViewMode == 2);
+
+    if (doEditor) collectMatches(editor->document(), term, editorMatches);
+    else editorMatches.clear();
+    if (doPreview) collectMatches(preview->document(), term, previewMatches);
+    else previewMatches.clear();
+
+    // 推进各自索引；fromStart 时定位到第一个匹配
+    auto advance = [fromStart, forward](int idx, int count) -> int {
+        if (count <= 0) return -1;
+        if (fromStart) return 0;
+        if (forward) return (idx < 0) ? 0 : (idx + 1) % count;
+        return (idx <= 0) ? count - 1 : idx - 1;
+    };
+    editorMatchIndex = advance(editorMatchIndex, editorMatches.size());
+    previewMatchIndex = advance(previewMatchIndex, previewMatches.size());
+
+    // 定位并滚动到当前匹配
+    if (doEditor && editorMatchIndex >= 0) {
+        QTextCursor c = editorMatches.at(editorMatchIndex);
+        editor->setTextCursor(c);
+        editor->ensureCursorVisible();
+    }
+    if (doPreview && previewMatchIndex >= 0) {
+        QTextCursor c = previewMatches.at(previewMatchIndex);
+        preview->setTextCursor(c);
+        preview->ensureCursorVisible();
+    }
+
+    // 高亮所有匹配：当前项橙色，其余浅黄
+    const QColor otherBg(255, 220, 80, 110);
+    const QColor currentBg(255, 140, 30, 170);
+
+    // 注意：Qt6 中 QPlainTextEdit::setExtraSelections 接受的正是
+    // QList<QTextEdit::ExtraSelection>，并无独立的 QPlainTextEdit::ExtraSelection 类型
+    QList<QTextEdit::ExtraSelection> esEditor;
+    for (int i = 0; i < editorMatches.size(); ++i) {
+        QTextEdit::ExtraSelection sel;
+        sel.cursor = editorMatches.at(i);
+        QTextCharFormat fmt;
+        fmt.setBackground(i == editorMatchIndex ? currentBg : otherBg);
+        sel.format = fmt;
+        esEditor.append(sel);
+    }
+    editor->setExtraSelections(esEditor);
+
+    QList<QTextEdit::ExtraSelection> esPreview;
+    for (int i = 0; i < previewMatches.size(); ++i) {
+        QTextEdit::ExtraSelection sel;
+        sel.cursor = previewMatches.at(i);
+        QTextCharFormat fmt;
+        fmt.setBackground(i == previewMatchIndex ? currentBg : otherBg);
+        sel.format = fmt;
+        esPreview.append(sel);
+    }
+    preview->setExtraSelections(esPreview);
+
+    // 状态文本
+    if (findStatus) {
+        if (currentViewMode == 1) {
+            findStatus->setText(tr("源码 %1/%2  预览 %3/%4")
+                                    .arg(editorMatchIndex + 1).arg(editorMatches.size())
+                                    .arg(previewMatchIndex + 1).arg(previewMatches.size()));
+            findStatus->setMinimumWidth(200);
+        } else {
+            const int idx = doEditor ? editorMatchIndex : previewMatchIndex;
+            const int cnt = doEditor ? editorMatches.size() : previewMatches.size();
+            findStatus->setText(tr("%1 / %2").arg(idx + 1).arg(cnt));
+            findStatus->setMinimumWidth(70);
+        }
+    }
+}
+
 void MainWindow::findText()
 {
-    bool ok;
-    QString text = QInputDialog::getText(this, tr("查找"), tr("查找内容:"), QLineEdit::Normal,
-                                         QString(), &ok);
-    if (!ok || text.isEmpty()) return;
+    if (!findDock) return;
+    findDock->show();
+    findDock->raise();
+    findEdit->setFocus();
+    findEdit->selectAll();
+    if (!findEdit->text().isEmpty())
+        performFind(true, true);
+}
 
-    // 从当前光标之后开始查找
-    bool found = editor->find(text);
-    if (!found) {
-        // 回到开头再找一次
-        QTextCursor cursor = editor->textCursor();
-        cursor.movePosition(QTextCursor::Start);
-        editor->setTextCursor(cursor);
-        found = editor->find(text);
-    }
-    if (!found)
-        QMessageBox::information(this, tr("查找"), tr("未找到 \"%1\"").arg(text));
+void MainWindow::findNext()
+{
+    performFind(true, false);
+}
+
+void MainWindow::findPrevious()
+{
+    performFind(false, false);
+}
+
+void MainWindow::onFindTextChanged()
+{
+    // 输入变化：从第一个匹配重新定位
+    editorMatchIndex = -1;
+    previewMatchIndex = -1;
+    performFind(true, true);
+}
+
+void MainWindow::closeFindBar()
+{
+    if (findDock) findDock->hide();
+    clearFindHighlights();
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
