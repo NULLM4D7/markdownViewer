@@ -1,0 +1,56 @@
+# ===== Qt / CMake 构建目录（整目录忽略）=====
+build/
+build-*/
+cmake-build-*/
+out/
+
+# ===== QtCreator 本地/机器相关配置，勿提交 =====
+.qtcreator/
+.qtc_clangd/
+CMakeLists.txt.user
+*.user
+*.user.*
+
+# ===== AUTOMOC / AUTOUIC / AUTORCC 自动生成的文件 =====
+moc_*.cpp
+moc_*.h
+ui_*.h
+qrc_*.cpp
+*.moc
+
+# ===== 编译产物 =====
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# ===== 如果你决定把发布包直接放进仓库，取消下面两行注释 =====
+# !releases/*.zip
+# !releases/*.exe
+
+# ===== 编辑器 / IDE =====
+.vscode/
+.vs/
+*.suo
+*.sln
+*.vcxproj*
+*.sdf
+*.opensdf
+*.VC.db
+
+# ===== 系统与临时文件 =====
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
+*.bak
+*~
