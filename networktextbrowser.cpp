@@ -5,8 +5,11 @@
 #include <QTextDocument>
 #include <QTextBlock>
 #include <QTextCursor>
+#include <QTextImageFormat>
+#include <QVector>
 #include <QMovie>
 #include <QFile>
+#include <QBuffer>
 #include <QSvgRenderer>
 #include <QPainter>
 #include <QRegularExpression>
@@ -145,6 +148,75 @@ void NetworkTextBrowser::clearGifMovies()
         movie->deleteLater();
     }
     gifMovies.clear();
+    // QMovie 不接管 QIODevice，缓冲区必须等 movie 停止后再释放
+    for (QBuffer *buf : gifBuffers) {
+        buf->close();
+        buf->deleteLater();
+    }
+    gifBuffers.clear();
+}
+
+void NetworkTextBrowser::setProvisionalImages(const QSet<QString> &names)
+{
+    provisionalNames = names;
+}
+
+void NetworkTextBrowser::ensureImageSizes()
+{
+    QTextDocument *doc = document();
+    if (!doc)
+        return;
+
+    struct Edit {
+        int pos;
+        int len;
+        QTextImageFormat fmt;
+    };
+    QVector<Edit> edits;
+
+    for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment frag = it.fragment();
+            if (!frag.isValid() || !frag.charFormat().isImageFormat())
+                continue;
+
+            QTextImageFormat fmt = frag.charFormat().toImageFormat();
+            const qreal w = fmt.width();
+            if (w <= 0)
+                continue;                       // 没有宽度：按图片自然尺寸，无需处理
+
+            const QString name = fmt.name();
+            if (fmt.height() > 0 && !provisionalNames.contains(name))
+                continue;                       // 宽高齐全且不是估算值 → 保持原样
+
+            const QUrl url(name);
+            QImage img = doc->resource(QTextDocument::ImageResource, url).value<QImage>();
+            if (img.isNull() || (img.width() <= 1 && img.height() <= 1))
+                img = loadResource(QTextDocument::ImageResource, url).value<QImage>();
+
+            if (!img.isNull() && img.width() > 1 && img.height() > 0) {
+                // 已有真实图片：按真实比例落实高度
+                fmt.setHeight(w * qreal(img.height()) / qreal(img.width()));
+                provisionalNames.remove(name);
+            } else {
+                // 远程图片还没下载完：先保留估算高度撑住布局，等图片到达后再重算
+                if (fmt.height() <= 0)
+                    fmt.setHeight(w * 0.5625);
+                provisionalNames.insert(name);
+            }
+            edits.append({frag.position(), frag.length(), fmt});
+        }
+    }
+
+    if (edits.isEmpty())
+        return;
+
+    QTextCursor cur(doc);
+    for (const Edit &e : edits) {
+        cur.setPosition(e.pos);
+        cur.setPosition(e.pos + e.len, QTextCursor::KeepAnchor);
+        cur.setCharFormat(e.fmt);
+    }
 }
 
 QVariant NetworkTextBrowser::loadResource(int type, const QUrl &name)
@@ -205,7 +277,15 @@ QVariant NetworkTextBrowser::loadResource(int type, const QUrl &name)
     }
 
     // 本地文件或非图片资源交给基类处理
-    return QTextBrowser::loadResource(type, name);
+    const QVariant res = QTextBrowser::loadResource(type, name);
+    if (type == QTextDocument::ImageResource && !res.isValid()) {
+        // 找不到图片时也返回一个透明占位图：让 Qt 始终能拿到 intrinsic size，
+        // 避免“只有宽度没有高度”时把文档高度算成负数。
+        QImage placeholder(16, 9, QImage::Format_ARGB32);
+        placeholder.fill(Qt::transparent);
+        return placeholder;
+    }
+    return res;
 }
 
 void NetworkTextBrowser::onGifFrameChanged(int frameNumber)
@@ -277,8 +357,36 @@ void NetworkTextBrowser::onImageLoaded(QNetworkReply *reply)
 
                 // 匹配图片名称
                 if (imgFormat.name() == url.toString()) {
-                    imgFormat.setWidth(image.width());
-                    imgFormat.setHeight(image.height());
+                    // 计算最终显示尺寸。
+                    //  - 源文显式给了宽+高（如表格 <img width="400" height="250">）→ 完全尊重；
+                    //  - 源文只给了宽度（百分比宽度已在预处理中换算成像素）→ 保持宽度、按比例补高度；
+                    //  - 没给尺寸 → 用原图自然尺寸，但超过视口宽度时等比缩小，避免撑出横向滚动条。
+                    // 必须同时写入宽和高：只写宽会让 QTextDocumentLayout 在图片资源尚未就绪时
+                    // 把高度算成 0（甚至负值），导致图片整块不显示。
+                    qreal w = imgFormat.width();
+                    qreal h = imgFormat.height();
+                    // 宽度由我们按原文（如 width="100%"）定，高度是临时估算的
+                    // → 拿到真实图片后必须按真实比例重算高度，否则比例会被锁死。
+                    const bool widthAuthoritative = provisionalNames.remove(imgFormat.name());
+                    if (widthAuthoritative && w > 0) {
+                        h = w * image.height() / qMax(1, image.width());
+                    } else if (w > 0 && h > 0) {
+                        // 保持
+                    } else if (w > 0) {
+                        h = w * image.height() / qMax(1, image.width());
+                    } else if (h > 0) {
+                        w = h * image.width() / qMax(1, image.height());
+                    } else {
+                        w = image.width();
+                        h = image.height();
+                        const qreal maxW = qMax<qreal>(200, viewport()->width() - 24);
+                        if (w > maxW) {
+                            h = h * maxW / w;
+                            w = maxW;
+                        }
+                    }
+                    imgFormat.setWidth(w);
+                    imgFormat.setHeight(h);
 
                     // 强制更新文档中的这个片段
                     QTextCursor cursor(document());
@@ -289,5 +397,26 @@ void NetworkTextBrowser::onImageLoaded(QNetworkReply *reply)
             }
         }
         block = block.next();
+    }
+
+    // 4. 远程 GIF 动画：复用本地 GIF 的帧注入机制。
+    //    QMovie 从 QIODevice 读取，缓冲区不归它所有，必须与 movie 同生命周期，
+    //    统一放进 gifBuffers 管理（clearGifMovies 时一起释放）。
+    if ((data.startsWith("GIF87a") || data.startsWith("GIF89a"))
+        && !gifMovies.contains(url)) {
+        QBuffer *buf = new QBuffer(this);
+        buf->setData(data);
+        buf->open(QIODevice::ReadOnly);
+        QMovie *movie = new QMovie(buf, QByteArray("GIF"), this);
+        if (movie->isValid()) {
+            gifBuffers.insert(url, buf);
+            gifMovies.insert(url, movie);
+            connect(movie, &QMovie::frameChanged,
+                    this, &NetworkTextBrowser::onGifFrameChanged);
+            movie->start();
+        } else {
+            delete movie;
+            delete buf;
+        }
     }
 }

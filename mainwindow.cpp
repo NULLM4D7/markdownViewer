@@ -21,6 +21,12 @@
 #include <QKeySequence>
 #include <QGuiApplication>
 #include <QPalette>
+#include <QTextBlock>
+#include <QTextBlockFormat>
+#include <QTextFragment>
+#include <QTextCharFormat>
+#include <QTextImageFormat>
+#include <QTimer>
 
 namespace {
 
@@ -167,6 +173,97 @@ QString convertHtmlTables(QString text)
     return text;
 }
 
+// 把 <img> 标签上形如 width="35%" 的属性换算成像素。
+// Qt 6.12 的 setMarkdown 不认百分比：width="100%" 会被解析成 width="-2"，
+// QTextDocumentLayout 拿到负宽度后把图片压成 0 高（整块看不见，甚至拖垮布局）。
+// 这里只重建该属性，其余属性与引号风格保持不变。
+static QString percentAttrToPixels(const QString &tag, const QString &attr, int ref)
+{
+    const QRegularExpression re(attr + R"RX(\s*=\s*(["']?)(\d+(?:\.\d+)?)\s*%\1)RX",
+                                QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch m = re.match(tag);
+    if (!m.hasMatch())
+        return tag;
+
+    const int px = qMax(1, qRound(m.captured(2).toDouble() * ref / 100.0));
+    QString result = tag;
+    result.replace(m.capturedStart(), m.capturedLength(),
+                   attr + QStringLiteral("=\"") + QString::number(px) + QStringLiteral("\""));
+    return result;
+}
+
+// 把形如
+//     <img src="a.png" width=80%
+//     class="center">
+// 这种"属性折到下一行"的标签合并成一行。
+// Qt 6.12 的 setMarkdown 只把第一行当标签，剩下的 "class="center">" 会被当成正文文本，
+// 并且整张图会被并进上一个段落（表现为压住上下标题）。必须先合并成单行标签。
+static QString collapseTagNewlines(const QString &text)
+{
+    static const QRegularExpression tagRe(R"(<(?:img|a|div|p|br|table|tr|td|th)\b[^>]*>)",
+                                          QRegularExpression::CaseInsensitiveOption);
+    QString out;
+    out.reserve(text.size());
+    int last = 0;
+    QRegularExpressionMatchIterator it = tagRe.globalMatch(text);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        out += text.mid(last, m.capturedStart() - last);
+        QString tag = m.captured();
+        if (tag.contains(QLatin1Char('\n')) || tag.contains(QLatin1Char('\r'))) {
+            tag.replace(QRegularExpression(R"([ \t]*[\r\n]+[ \t]*)"), QStringLiteral(" "));
+        }
+        out += tag;
+        last = m.capturedStart() + m.capturedLength();
+    }
+    out += text.mid(last);
+    return out;
+}
+
+// 保证"写了宽度的 <img>"同时带高度。
+// Qt 6.12 的 QTextImageHandler 在拿不到图片资源时无法由宽度推算高度，
+// 会把文档总高度算成负数（实测约 -2^25 / 8388625），此后所有段落都塌成 0 高度，
+// 表现为"从某一节开始整片内容不可见、只剩一张图"，切换视图重建文档才恢复。
+// 这里先按 16:9 估算高度撑住布局，真实图片到达后由 NetworkTextBrowser 按真实比例重算。
+static QString ensureImageHeight(const QString &tag, QSet<QString> &provisional)
+{
+    static const QRegularExpression widthRe(
+        R"(\bwidth\s*=\s*["']?(\d+(?:\.\d+)?)["']?)",
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression heightRe(
+        R"(\bheight\s*=\s*["']?(\d+(?:\.\d+)?)["']?)",
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression srcRe(
+        R"(\bsrc\s*=\s*["']?([^"'\s>]+)["']?)",
+        QRegularExpression::CaseInsensitiveOption);
+
+    const QRegularExpressionMatch wm = widthRe.match(tag);
+    if (!wm.hasMatch())
+        return tag;
+    if (heightRe.match(tag).hasMatch())
+        return tag;
+
+    const qreal w = wm.captured(1).toDouble();
+    if (w <= 0)
+        return tag;
+
+    const int h = qMax(1, qRound(w * 0.5625));
+
+    const QString src = srcRe.match(tag).captured(1);
+    if (!src.isEmpty())
+        provisional.insert(src);
+
+    QString out = tag;
+    const int gt = out.lastIndexOf(QLatin1Char('>'));
+    if (gt < 0)
+        return tag;
+    int insertAt = gt;
+    if (gt > 0 && out.at(gt - 1) == QLatin1Char('/'))
+        insertAt = gt - 1;
+    out.insert(insertAt, QStringLiteral(" height=\"%1\" ").arg(h));
+    return out;
+}
+
 } // namespace
 
 MainWindow::MainWindow(QWidget *parent)
@@ -192,6 +289,12 @@ MainWindow::MainWindow(QWidget *parent)
 
     // 初始化标题
     updateWindowTitle();
+
+    // 窗口完成首次布局后再渲染一次：此时预览区宽度才是真实值，
+    // 百分比宽度（如 width="100%"）才能换算准确。
+    QTimer::singleShot(0, this, [this]() {
+        if (currentViewMode != 0) updatePreview();
+    });
 }
 
 MainWindow::~MainWindow()
@@ -261,12 +364,27 @@ void MainWindow::setViewMode(int mode)
     }
 }
 
-QString MainWindow::preprocessMarkdown(const QString &markdown)
+QString MainWindow::preprocessMarkdown(const QString &markdown, int imageRefWidth)
 {
     QString result = markdown;
 
     // 1. 移除 GFM 特有的 markdown="1" 属性
     result.replace(QRegularExpression("markdown=\"1\""), "");
+
+    // 1.2 合并"属性折到下一行"的标签（如 <img src="..." width=80% \n class="center">）。
+    //     不合并的话 Qt 只认第一行为标签，后半截 "class="center">" 变成正文，
+    //     图片还会被并进上一个段落而压住上下标题。
+    result = collapseTagNewlines(result);
+
+    // 1.3 <p> 与 <div> 等价处理：Qt 的 setMarkdown 不认块级容器，
+    //     <p align="center"> 会让紧随其后的标题被并进图片所在的段落（表现为标题被图片压住）。
+    //     统一改写成 <div>，复用下面 div 的对齐记录与"内容独立成段"逻辑。
+    result.replace(QRegularExpression(R"(<p\b([^>]*)>)",
+                                      QRegularExpression::CaseInsensitiveOption),
+                   QStringLiteral("<div\\1>"));
+    result.replace(QRegularExpression(R"(</p\s*>)",
+                                      QRegularExpression::CaseInsensitiveOption),
+                   QStringLiteral("</div>"));
 
     // 1.5 规范化 void 元素为自闭合形式（关键兼容点）。
     //     Qt 6.12 的 setMarkdown 遇到"非自闭合"的 <br> / <img ...>（结尾没有 />）
@@ -281,15 +399,187 @@ QString MainWindow::preprocessMarkdown(const QString &markdown)
                                       QRegularExpression::CaseInsensitiveOption),
                    QStringLiteral("<img\\1 />"));
 
+    // 1.6 兼容 <div align="center"><img width="100%" ...></div> 这类"块级图片"。
+    //     Qt 6.12 的 setMarkdown 无法解析百分比宽高：width="100%" 会变成 width="-2"，
+    //     QTextDocumentLayout 得到负宽度后把图片压成 0 高（探针：文档高度从 280 变成 22），
+    //     表现为整张图不显示。这里把百分比换算成像素，并记录 div 的对齐方式。
+    {
+        imageAlignments.clear();
+        provisionalImages.clear();
+        const int refW = imageRefWidth > 0 ? imageRefWidth : 800;
+
+        // (a) 记录 <div align=...> 包裹的独立图片的对齐方式
+        const QRegularExpression divRe(R"(<div\b([^>]*)>(.*?)</div>)",
+                                       QRegularExpression::CaseInsensitiveOption |
+                                       QRegularExpression::DotMatchesEverythingOption);
+        const QRegularExpression srcRe(R"(<img\b[^>]*\bsrc\s*=\s*["']?([^"'\s>]+)["']?)",
+                                       QRegularExpression::CaseInsensitiveOption);
+        // 用于"div 内除了图片还有没有别的正文"的判断：必须匹配整个 <img> 标签，
+        // 否则自闭合的 " />" 会残留，被误判成正文而跳过对齐。
+        const QRegularExpression imgAnyRe(R"(<img\b[^>]*>)",
+                                          QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpression alignRe(R"(\balign\s*=\s*["']?([a-zA-Z]+)["']?)",
+                                         QRegularExpression::CaseInsensitiveOption);
+        QRegularExpressionMatchIterator dit = divRe.globalMatch(result);
+        while (dit.hasNext()) {
+            const QRegularExpressionMatch m = dit.next();
+            const QString inner = m.captured(2);
+            // 嵌套 div / div 内还有正文的情况不处理，避免误判
+            if (inner.contains(QRegularExpression(R"(<div\b)",
+                                                  QRegularExpression::CaseInsensitiveOption)))
+                continue;
+            QString rest = inner;
+            rest.remove(imgAnyRe);
+            rest.remove(QRegularExpression(R"(<[^>]+>)"));
+            if (!rest.trimmed().isEmpty())
+                continue;
+
+            const QString av = alignRe.match(m.captured(1)).captured(1).toLower();
+            Qt::Alignment align = Qt::AlignLeft;
+            if (av == QLatin1String("center")) align = Qt::AlignHCenter;
+            else if (av == QLatin1String("right")) align = Qt::AlignRight;
+
+            QRegularExpressionMatchIterator sit = srcRe.globalMatch(inner);
+            while (sit.hasNext())
+                imageAlignments.insert(sit.next().captured(1), align);
+        }
+
+        // (b) 把 <img> 上的百分比宽高换算成像素
+        //     该 Qt 构建没有 replace(regex, functor)，用 globalMatch + 倒序替换。
+        const QRegularExpression imgTagRe(R"(<img\b[^>]*/?>)",
+                                          QRegularExpression::CaseInsensitiveOption);
+        QVector<QPair<int, int>> imgPos;
+        QStringList imgRepl;
+        QRegularExpressionMatchIterator iit = imgTagRe.globalMatch(result);
+        while (iit.hasNext()) {
+            const QRegularExpressionMatch m = iit.next();
+            QString tag = m.captured();
+            const QString orig = tag;
+            tag = percentAttrToPixels(tag, QStringLiteral("width"), refW);
+            tag = percentAttrToPixels(tag, QStringLiteral("height"), refW);
+            tag = ensureImageHeight(tag, provisionalImages);   // 宽度有、高度没 → 补高度
+            if (tag != orig) {
+                imgPos << qMakePair(m.capturedStart(), m.capturedLength());
+                imgRepl << tag;
+            }
+        }
+        for (int i = imgPos.size() - 1; i >= 0; --i)
+            result.replace(imgPos.at(i).first, imgPos.at(i).second, imgRepl.at(i));
+    }
+
     // 2. 兼容原生 HTML 表格：先转成 GFM 管道表格 + Markdown 图片。
     //    必须在剥离 <div> 之前处理，否则表格会与 div 一起被误处理；
     //    转成 GFM 后可绕开 Qt setMarkdown 丢弃原始 HTML 块的问题。
     result = convertHtmlTables(result);
 
-    // 3. 简化不支持的复杂 div (如居中 div)，直接去掉 div 标签，保留内容
-    // 注意：Qt 的 QTextDocument 支持简单 HTML，但块级 div 经常导致内部 markdown 不解析
-    result.replace(QRegularExpression("<div[^>]*>"), "");
-    result.replace(QRegularExpression("</div>"), "");
+    // 2.5 GFM 管道表格必须与前后段落用空行隔开。
+    //     Qt 6.12 的 setMarkdown 在表格前没有空行时，会把整张表当成上一段的续行：
+    //     "引导句 | method | batch-size | ... |----|----|" 挤成一行纯文本（探针 tables=0）。
+    //     表格后紧跟正文同理，补一个空行避免被并进最后一行单元格。
+    {
+        const QRegularExpression sepRe(R"(^\|?[\s|:\-]+\|[\s|:\-]*$)",
+                                       QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpression pipeLineRe(R"(^\s*\|)");
+        QStringList lines = result.split('\n');
+        QStringList outLines;
+        outLines.reserve(lines.size() + 8);
+        bool inFence = false;
+        for (int i = 0; i < lines.size(); ++i) {
+            const QString trimmed = lines[i].trimmed();
+            if (trimmed.startsWith(QLatin1String("```"))
+                || trimmed.startsWith(QLatin1String("~~~"))) {
+                inFence = !inFence;
+                outLines << lines[i];
+                continue;
+            }
+            if (inFence) {
+                outLines << lines[i];
+                continue;
+            }
+
+            // 表格起始 = 本行是表头行，下一行是 |---|---| 分隔行
+            bool tableStart = false;
+            if (pipeLineRe.match(lines[i]).hasMatch() && i + 1 < lines.size()
+                && sepRe.match(lines[i + 1].trimmed()).hasMatch()) {
+                tableStart = true;
+            }
+            if (tableStart && !outLines.isEmpty() && !outLines.last().trimmed().isEmpty())
+                outLines << QString();           // 表前补空行
+
+            // 表格结束 = 本行仍属于表格、下一行不是表格行 → 表后补空行
+            const bool isTableLine = pipeLineRe.match(lines[i]).hasMatch();
+            outLines << lines[i];
+            if (isTableLine && i + 1 < lines.size()) {
+                const QString next = lines[i + 1];
+                if (!pipeLineRe.match(next).hasMatch() && !next.trimmed().isEmpty())
+                    outLines << QString();       // 表后补空行
+            }
+        }
+        result = outLines.join('\n');
+    }
+
+    // 3. 简化不支持的复杂 div (如居中 div)，保留内容但让 div 内的内容另起一行（独立块）。
+    //    Qt 的 setMarkdown 不支持块级 div，早先直接删标签会让 <div> 内的内容与前后正文
+    //    挤在同一行/同一段落。这里改为：div 标签换成空行实现块级分隔。
+    //    - 标签独占一行时，删掉后该行本身即为空行，无需再插换行；
+    //    - 标签与其它内容同行时，替换成 "\n\n" 强制成段；
+    //    - 管道表格行（以 | 开头）内不能插入换行，否则表格会被拆散，仍按原方式只删标签；
+    //    - 代码围栏内的标签原样保留，避免破坏示例代码。
+    //    另外：div 内只有图片时，Qt 会把该行并进上一个段落（实测中间有空行也挡不住），
+    //    需要一个零宽空格作"段落起点"，图片才会真正另起一行。
+    {
+        const QRegularExpression divTagRe(R"(</?div\b[^>]*>)",
+                                          QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpression divOpenRe(R"(<div\b[^>]*>)",
+                                           QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpression divCloseRe(R"(</div\s*>)",
+                                           QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpression imgOnlyRe(R"(^(?:\s*<img\b[^>]*?/?>)+\s*$)",
+                                           QRegularExpression::CaseInsensitiveOption);
+
+        QStringList dl = result.split('\n');
+        int depth = 0;          // div 嵌套深度
+        bool inFence = false;   // 是否处于 ``` / ~~~ 代码围栏内
+        for (int i = 0; i < dl.size(); ++i) {
+            const QString trimmed = dl[i].trimmed();
+            if (trimmed.startsWith(QLatin1String("```"))
+                || trimmed.startsWith(QLatin1String("~~~"))) {
+                inFence = !inFence;
+                continue;
+            }
+            if (inFence)
+                continue;
+
+            // 统计该行 div 开/闭标签数量，并推算本行内容是否位于 div 内
+            int opens = 0;
+            int closes = 0;
+            for (auto it = divOpenRe.globalMatch(dl[i]); it.hasNext(); it.next()) ++opens;
+            for (auto it = divCloseRe.globalMatch(dl[i]); it.hasNext(); it.next()) ++closes;
+            const bool inDiv = (depth > 0) || (opens > 0);
+            depth = qMax(0, depth + opens - closes);
+
+            if (opens + closes > 0) {
+                if (trimmed.startsWith('|')) {
+                    dl[i].remove(divTagRe);        // 表格单元格内：只删标签
+                    continue;
+                }
+                QString rest = dl[i];
+                rest.remove(divTagRe);
+                if (rest.trimmed().isEmpty())
+                    dl[i].remove(divTagRe);        // 标签独占一行：删掉即为空行
+                else
+                    dl[i].replace(divTagRe, QStringLiteral("\n\n"));
+            }
+
+            if (inDiv && imgOnlyRe.match(dl[i]).hasMatch()) {
+                // 去掉行首缩进（否则居中时图片会偏移；缩进 4 空格还会被当成代码块），
+                // 再用零宽空格让图片独立成段。
+                dl[i] = dl[i].trimmed();
+                dl[i].prepend(QChar(0x200B));
+            }
+        }
+        result = dl.join('\n');
+    }
 
     // 3.5 兼容 <details>/<summary> 折叠块。
     //     Qt 的 setMarkdown 不支持 details，会把整个块内容挤成一段、丢失列表/代码块/链接结构。
@@ -375,16 +665,71 @@ void MainWindow::updatePreview()
 
     QString rawMarkdown = editor->toPlainText();
 
+    // 百分比宽度按当前预览区可用宽度换算；窗口尚未完成布局时退回按窗口宽度估算。
+    int refW = preview->viewport()->width();
+    if (refW < 320) {
+        const int winW = width();
+        refW = (currentViewMode == 1) ? winW / 2 : winW;
+    }
+    refW = qMax(320, refW - 24);
+
     // 预处理 Markdown
-    QString safeMarkdown = preprocessMarkdown(rawMarkdown);
+    QString safeMarkdown = preprocessMarkdown(rawMarkdown, refW);
 
     if (!currentFilePath.isEmpty()) {
         QFileInfo fi(currentFilePath);
         preview->document()->setBaseUrl(QUrl::fromLocalFile(fi.absolutePath() + "/"));
     }
 
+    // 高度是临时估算的图片清单：真实图片到达后要按真实比例重算高度
+    preview->setProvisionalImages(provisionalImages);
+
     // 使用预处理后的内容渲染
     preview->setMarkdown(safeMarkdown);
+
+    // 立刻补齐所有“有宽度无高度”的图片：否则 Qt 在图片资源尚未就绪时算不出高度，
+    // 会把文档总高度算成负数，导致此后的段落全部塌成 0 高度、整片内容不可见
+    // （表现为“从某一节开始看不见了，只剩一张图”，切一次视图重建文档才恢复）。
+    preview->ensureImageSizes();
+
+    // <div align="center"> 包裹的图片按块居中（markdown 本身无法表达块对齐）
+    applyImageAlignments();
+
+    // 强制一次完整重排。QTextDocumentLayout 是增量式的（单轮只排有限高度，约 2000px），
+    // setMarkdown 后若不再整体排一遍，超出首轮高度的段落会一直保持 0 高度：
+    // 表现为"从某一节开始整片内容不可见、只剩一张图"，切换视图（重建文档）才恢复。
+    if (preview->document()->textWidth() > 0)
+        preview->document()->setTextWidth(preview->document()->textWidth());
+}
+
+void MainWindow::applyImageAlignments()
+{
+    if (imageAlignments.isEmpty()) return;
+
+    QTextDocument *doc = preview->document();
+    QTextBlock block = doc->begin();
+    while (block.isValid()) {
+        bool found = false;
+        QString name;
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment frag = it.fragment();
+            if (frag.isValid() && frag.charFormat().isImageFormat()) {
+                name = frag.charFormat().toImageFormat().name();
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            auto ait = imageAlignments.constFind(name);
+            if (ait != imageAlignments.constEnd() && *ait != Qt::AlignLeft) {
+                QTextCursor cursor(block);
+                QTextBlockFormat fmt = cursor.blockFormat();
+                fmt.setAlignment(*ait);
+                cursor.setBlockFormat(fmt);
+            }
+        }
+        block = block.next();
+    }
 }
 
 void MainWindow::setupMenus()

@@ -9,6 +9,8 @@
 #include <QLabel>      // 新增
 #include <QTextCursor>
 #include <QVector>
+#include <QHash>
+#include <QSet>
 #include "networktextbrowser.h" // 引入新头文件
 
 QT_BEGIN_NAMESPACE
@@ -61,6 +63,7 @@ private:
     void clearFindHighlights();      // 清除两个视图的高亮
     void collectMatches(QTextDocument *doc, const QString &term,
                         QVector<QTextCursor> &out) const;    // 收集某文档的所有匹配
+    void applyImageAlignments();     // 按 <div align=...> 记录的信息对齐图片块
 
     Ui::MainWindow *ui;
     QPlainTextEdit *editor;
@@ -89,7 +92,13 @@ private:
     int editorMatchIndex = -1;
     int previewMatchIndex = -1;
 
-    QString preprocessMarkdown(const QString &markdown);
+    // <div align="center"> 等包裹的独立图片，记录其对齐方式（渲染后再设块对齐）
+    QHash<QString, Qt::Alignment> imageAlignments;
+
+    // 高度只是"先按 16:9 撑住布局"的图片（src 列表），真实图片到达后需按真实比例重算
+    QSet<QString> provisionalImages;
+
+    QString preprocessMarkdown(const QString &markdown, int imageRefWidth = 800);
 };
 
 #endif // MAINWINDOW_H
